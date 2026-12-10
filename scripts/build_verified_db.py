@@ -5,14 +5,14 @@
 MASTERSCREEN v10.0 — 전종목 Zero-Fallback 공식 데이터 수집 및 검증 배치 엔진
 ===============================================================================
 핵심 원칙:
-  1. 속도보다 정확성: 재무제표는 분기 캐시(기본 30일 보관, --refresh-fin 시 갱신),
+  1. 속도보다 정확성: 재무제표는 분기 캐시(기본 보관, --refresh-fin 시 갱신),
      기술지표(300일 일봉)는 장 마감 후 1일 1회 전수 계산.
   2. Zero-Fallback (가짜 기본값 100% 금지):
-     - 누락된 데이터는 절대 0, close*0.96, 5%, 8% 등으로 채우지 않고 null(None) 유지.
-     - 필수 데이터가 1개라도 null이면 해당 대가 판정을 'NO_DATA'로 차단 (오통과 0%).
+     - 누락된 데이터는 절대 0, close*0.96, 5%, 8% 등으로 채우지 않고 None 유지.
+     - 필수 데이터가 1개라도 None이면 해당 대가 판정을 'NO_DATA'로 차단 (오통과 0%).
   3. 공식 원천 데이터 사용:
-     - 국내(KR): 네이버 증권 공식 재무/차트 API + (선택) 금융감독원 Open DART API
-     - 미국(US): 미국 SEC EDGAR 공식 XBRL 공시 API(무료/키불필요) + Yahoo 300일 일봉
+     - 국내(KR): 네이버 증권 공식 재무/차트 API
+     - 미국(US): 미국 SEC EDGAR 공식 XBRL 공시 API(무료/키불필요) + Yahoo 2년 일봉
 ===============================================================================
 """
 
@@ -23,7 +23,6 @@ import json
 import math
 import os
 import re
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -248,10 +247,10 @@ def compute_technicals_from_candles(candles: List[Dict[str, float]], market: str
 
 
 # -----------------------------------------------------------------------------
-# 2. 국내 주식 (KR) 공식 수집기 — 네이버 증권 + Open DART(선택)
+# 2. 국내 주식 (KR) 공식 수집기 — 네이버 증권 공식 API
 # -----------------------------------------------------------------------------
 def fetch_kr_universe() -> List[Dict[str, Any]]:
-    """코스피·코스닥 전종목 목록 수집 (스팩·ETN·우선주 제외)."""
+    """코스피·코스닥 전종목 목록 수집 (스팩·우선주 제외)."""
     universe: Dict[str, Dict[str, Any]] = {}
     for ex in ("KOSPI", "KOSDAQ"):
         for page in range(1, 45):
@@ -265,7 +264,6 @@ def fetch_kr_universe() -> List[Dict[str, Any]]:
                 name = str(st.get("stockName") or "").strip()
                 if not re.match(r"^\d{6}$", code) or not name:
                     continue
-                # 스팩 및 우선주(코드 끝자리 0이 아닌 경우 일부 제외) 필터링
                 if "스팩" in name or code[-1] != "0":
                     continue
                 mcap_eok = safe_float(st.get("marketValue"))
@@ -274,6 +272,45 @@ def fetch_kr_universe() -> List[Dict[str, Any]]:
                     "market": "KR",
                     "ticker": code,
                     "name": name,
+                    "displayName": name,
+                    "engName": name,
+                    "exchange": ex,
+                    "indices": [ex],
+                    "sector": "국내 상장사",
+                    "marketCap": round(mcap_eok * 1e8) if mcap_eok is not None else None,
+                }
+            if len(stocks) < 100:
+                break
+    return list(universe.values())
+
+
+def fetch_kr_candles(code: str, count: int = 300) -> List[Dict[str, float]]:
+    """네이버 증권 fchart 공식 300일 일봉 수집."""
+    url = f"https://fchart.stock.naver.com/sise.nhn?symbol={code}&timeframe=day&count={count}&requestType=0"
+    xml = http_get_text(url, HEADERS_WEB, timeout=12)
+    if not xml:
+        return []
+    candles: List[Dict[str, float]] = []
+    for m in re.finditer(r'data="(\d{8})\|([\d.]+)\|([\d.]+)\|([\d.]+)\|([\d.]+)\|([\d.]+)"', xml):
+        raw_d = m.group(1)
+        o = safe_float(m.group(2))
+        h = safe_float(m.group(3))
+        lo = safe_float(m.group(4))
+        c = safe_float(m.group(5))
+        v = safe_float(m.group(6))
+        if c is None or c <= 0:
+            continue
+        candles.append({
+            "date": f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}",
+            "open": o if (o is not None and o > 0) else c,
+            "high": h if (h is not None and h > 0) else c,
+            "low": lo if (lo is not None and lo > 0) else c,
+            "close": c,
+            "volume": v if v is not None else 0.0,
+        })
+    return candles
+
+
 def _extract_naver_row_series(
     row_list: List[dict],
     keyword: str,
@@ -360,7 +397,6 @@ def fetch_kr_financials_naver(code: str) -> Dict[str, Any]:
                 })
         fin["annualYears"] = years_out[-5:]
 
-        # 최근 유효값 추출
         if fin["per"] is None:
             valid_pers = [x for x in pers if x is not None and x > 0]
             if valid_pers:
@@ -386,7 +422,6 @@ def fetch_kr_financials_naver(code: str) -> Dict[str, Any]:
             if valid_divs:
                 fin["divYield"] = valid_divs[-1]
 
-        # 연간 매출·EPS YoY 성장률
         valid_rev_pts = [x for x in revs if x is not None]
         if len(valid_rev_pts) >= 2 and valid_rev_pts[-2] > 0:
             fin["revGrowthY"] = round(((valid_rev_pts[-1] - valid_rev_pts[-2]) / abs(valid_rev_pts[-2])) * 100.0, 1)
@@ -409,7 +444,6 @@ def fetch_kr_financials_naver(code: str) -> Dict[str, Any]:
         if valid_q_debts:
             fin["debtRatio"] = valid_q_debts[-1]
 
-        # YYYYMM 기준 정확히 1년 전 동일 분기 매칭
         q_eps_by_ym: Dict[str, float] = {}
         ordered_yms: List[str] = []
         for idx, k in enumerate(q_keys):
@@ -430,7 +464,7 @@ def fetch_kr_financials_naver(code: str) -> Dict[str, Any]:
 
 
 # -----------------------------------------------------------------------------
-# 3. 미국 주식 (US) 공식 수집기 — SEC EDGAR XBRL + Yahoo 300일 일봉
+# 3. 미국 주식 (US) 공식 수집기 — SEC EDGAR XBRL + Yahoo 2년 일봉
 # -----------------------------------------------------------------------------
 def fetch_us_universe(limit: Optional[int] = None) -> List[Dict[str, Any]]:
     """미국 SEC 공식 상장사 목록 (NASDAQ / NYSE / AMEX)."""
@@ -490,6 +524,35 @@ def fetch_us_candles_yahoo(ticker: str) -> Tuple[List[Dict[str, float]], Dict[st
     if not res:
         return [], {}
     item = res[0]
+    ts_list = item.get("timestamp") or []
+    quote = (((item.get("indicators") or {}).get("quote") or [{}])[0]) or {}
+    opens = quote.get("open") or []
+    highs = quote.get("high") or []
+    lows = quote.get("low") or []
+    closes = quote.get("close") or []
+    vols = quote.get("volume") or []
+
+    candles: List[Dict[str, float]] = []
+    for i, ts in enumerate(ts_list):
+        c = safe_float(closes[i]) if i < len(closes) else None
+        if c is None or c <= 0:
+            continue
+        o = safe_float(opens[i]) if i < len(opens) else None
+        h = safe_float(highs[i]) if i < len(highs) else None
+        lo = safe_float(lows[i]) if i < len(lows) else None
+        v = safe_float(vols[i]) if i < len(vols) else None
+        dt = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+        candles.append({
+            "date": dt,
+            "open": o if (o is not None and o > 0) else c,
+            "high": h if (h is not None and h > 0) else c,
+            "low": lo if (lo is not None and lo > 0) else c,
+            "close": c,
+            "volume": v if v is not None else 0.0,
+        })
+    return candles, (item.get("meta") or {})
+
+
 def _extract_sec_series(
     us_gaap: dict,
     tags: List[str],
@@ -512,8 +575,7 @@ def _extract_sec_series(
             val = safe_float(it.get("val"))
             if not end_dt or val is None:
                 continue
-            # 기간 필터링: 연간(10-K: 300일↑), 단일 분기(10-Q: 60~115일) 정확히 구분
-            if (min_days is not None or max_days is not None):
+            if min_days is not None or max_days is not None:
                 start_dt = it.get("start")
                 if not start_dt:
                     continue
@@ -569,7 +631,6 @@ def fetch_us_financials_sec(cik10: str) -> Dict[str, Any]:
     )
     ni_ann = _extract_sec_series(us_gaap, ["NetIncomeLoss"], "USD", ("10-K",), min_days=300)
     eps_ann = _extract_sec_series(us_gaap, ["EarningsPerShareDiluted"], "USD/shares", ("10-K",), min_days=300)
-    # 10-Q 중 3개월 단일 분기(60~115일) EPS만 추출 (6개월/9개월 누적치 혼입 차단)
     eps_qtr = _extract_sec_series(
         us_gaap,
         ["EarningsPerShareDiluted"],
@@ -626,7 +687,7 @@ def fetch_us_financials_sec(cik10: str) -> Dict[str, Any]:
     if eps_ann:
         fin["epsTtm"] = eps_ann[-1][1]
 
-    # 최신 3개월 분기 EPS 대비 정확히 1년 전(350~385일 전) 동일 분기 YoY 성장률 계산
+    # 최신 3개월 단일 분기 EPS 대비 1년 전(345~390일 전) 동일 분기 YoY 성장률 계산
     if len(eps_qtr) >= 2:
         try:
             latest_dt_str, latest_val = eps_qtr[-1]
@@ -638,96 +699,6 @@ def fetch_us_financials_sec(cik10: str) -> Dict[str, Any]:
                     break
         except Exception:
             pass
-            by_end[end_dt] = val
-        if by_end:
-            return sorted(by_end.items(), key=lambda x: x[0])
-    return []
-
-
-def fetch_us_financials_sec(cik10: str) -> Dict[str, Any]:
-    """미국 SEC EDGAR 공식 CompanyFacts XBRL 원천 재무제표 수집 (무료 · 키 불필요)."""
-    fin: Dict[str, Any] = {
-        "per": None,
-        "pbr": None,
-        "roe": None,
-        "debtRatio": None,
-        "divYield": 0.0,
-        "epsGrowthQ": None,
-        "epsGrowthY": None,
-        "revGrowthY": None,
-        "epsTtm": None,
-        "equity": None,
-        "sharesOut": None,
-        "ocfTtm": None,
-        "fcfTtm": None,
-        "inventoryFq": None,
-        "isNetCash": None,
-        "annualYears": [],
-        "finSource": "SEC EDGAR 공식 XBRL (10-K/10-Q)",
-        "finUpdatedAt": now_kst_str(),
-    }
-    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json"
-    data = http_get_json(url, HEADERS_SEC, timeout=15)
-    us_gaap = ((data or {}).get("facts") or {}).get("us-gaap") or {}
-    if not us_gaap:
-        return fin
-
-    rev_ann = _extract_sec_series(
-        us_gaap,
-        ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet"],
-        "USD",
-        ("10-K",),
-    )
-    ni_ann = _extract_sec_series(us_gaap, ["NetIncomeLoss"], "USD", ("10-K",))
-    eps_ann = _extract_sec_series(us_gaap, ["EarningsPerShareDiluted"], "USD/shares", ("10-K",))
-    eps_qtr = _extract_sec_series(us_gaap, ["EarningsPerShareDiluted"], "USD/shares", ("10-Q",))
-    eq_all = _extract_sec_series(
-        us_gaap,
-        ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
-        "USD",
-        ("10-K", "10-Q"),
-    )
-    liab_all = _extract_sec_series(us_gaap, ["Liabilities"], "USD", ("10-K", "10-Q"))
-    ocf_ann = _extract_sec_series(
-        us_gaap,
-        ["NetCashProvidedByUsedInOperatingActivities"],
-        "USD",
-        ("10-K",),
-    )
-    capex_ann = _extract_sec_series(
-        us_gaap,
-        ["PaymentsToAcquirePropertyPlantAndEquipment"],
-        "USD",
-        ("10-K",),
-    )
-    cash_all = _extract_sec_series(
-        us_gaap,
-        ["CashAndCashEquivalentsAtCarryingValue"],
-        "USD",
-        ("10-K", "10-Q"),
-    )
-    debt_all = _extract_sec_series(
-        us_gaap,
-        ["LongTermDebtNoncurrent", "LongTermDebt"],
-        "USD",
-        ("10-K", "10-Q"),
-    )
-    inv_all = _extract_sec_series(us_gaap, ["InventoryNet"], "USD", ("10-K", "10-Q"))
-    shares_all = _extract_sec_series(
-        us_gaap,
-        ["WeightedAverageNumberOfDilutedSharesOutstanding"],
-        "shares",
-        ("10-K", "10-Q"),
-    )
-
-    if len(rev_ann) >= 2 and rev_ann[-2][1] > 0:
-        fin["revGrowthY"] = round(((rev_ann[-1][1] - rev_ann[-2][1]) / abs(rev_ann[-2][1])) * 100.0, 1)
-    if len(eps_ann) >= 2 and eps_ann[-2][1] > 0:
-        fin["epsGrowthY"] = round(((eps_ann[-1][1] - eps_ann[-2][1]) / abs(eps_ann[-2][1])) * 100.0, 1)
-    if eps_ann:
-        fin["epsTtm"] = eps_ann[-1][1]
-    if len(eps_qtr) >= 5 and eps_qtr[-5][1] > 0:
-        fin["epsGrowthQ"] = round(((eps_qtr[-1][1] - eps_qtr[-5][1]) / abs(eps_qtr[-5][1])) * 100.0, 1)
 
     if eq_all:
         fin["equity"] = eq_all[-1][1]
@@ -746,7 +717,6 @@ def fetch_us_financials_sec(cik10: str) -> Dict[str, Any]:
     if cash_all and debt_all:
         fin["isNetCash"] = bool(cash_all[-1][1] > debt_all[-1][1])
 
-    # 연간 테이블(최근 5개년)
     rev_map = {dt[:4]: v for dt, v in rev_ann}
     ni_map = {dt[:4]: v for dt, v in ni_ann}
     eps_map = {dt[:4]: v for dt, v in eps_ann}
@@ -783,7 +753,7 @@ def evaluate_strict(stock: Dict[str, Any]) -> Dict[str, Any]:
     div_y = stock.get("divYield")
     ocf = stock.get("ocfTtm")
 
-    # 미국 주식의 경우 가격 + SEC EPS/자본으로 PER/PBR 실시간 정밀 산출
+    # 미국 주식은 최신 가격 + SEC EPS/자본으로 PER/PBR 정밀 산출
     if stock["market"] == "US" and price and price > 0:
         eps_ttm = stock.get("epsTtm")
         if per is None and eps_ttm and eps_ttm > 0:
@@ -819,6 +789,12 @@ def evaluate_strict(stock: Dict[str, Any]) -> Dict[str, Any]:
     else:
         rev_or_eps_ok = (rev_y is not None and rev_y >= 15.0) or (eps_y is not None and eps_y >= 20.0)
         if eps_q >= 25.0 and rev_or_eps_ok and roe >= 17.0 and rs >= 80:
+            oneil_status = "PASS"
+        elif (eps_q >= 18.0 or (eps_y is not None and eps_y >= 18.0)) and roe >= 14.0 and rs >= 70:
+            oneil_status = "WARN"
+        else:
+            oneil_status = "FAIL"
+
     # 2) 피터 린치 (GARP + 현금흐름/영업이익 실측 검증)
     op_inc = stock.get("operatingIncome")
     if peg is None:
@@ -989,6 +965,9 @@ def build_market_db(market: str, refresh_fin: bool = False, limit: Optional[int]
     if limit:
         universe = universe[:limit]
     print(f"[{market}] 대상 종목 수: {len(universe)}개")
+
+    fin_cache = load_fin_cache(market)
+    results: List[Dict[str, Any]] = []
 
     def process_one(base: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], Optional[Dict[str, Any]]]:
         tk = base["ticker"]
