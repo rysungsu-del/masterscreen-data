@@ -1,81 +1,81 @@
 name: MASTERSCREEN Verified DB Update
 
 on:
-schedule:
-- cron: '10 7 * * 1-5'
-- cron: '10 22 * * 1-5'
-- cron: '0 18 1,15 * *'
-workflow_dispatch:
-inputs:
-market:
-description: 'Market (KR / US / ALL)'
-required: true
-default: 'KR'
-type: choice
-options:
-- KR
-- US
-- ALL
-refresh_financials:
-description: 'Refresh Financials (Check on first run)'
-required: false
-default: false
-type: boolean
+  schedule:
+    - cron: '10 7 * * 1-5'
+    - cron: '10 22 * * 1-5'
+    - cron: '0 18 1,15 * *'
+  workflow_dispatch:
+    inputs:
+      market:
+        description: 'Market (KR / US / ALL)'
+        required: true
+        default: 'KR'
+        type: choice
+        options:
+          - KR
+          - US
+          - ALL
+      refresh_financials:
+        description: 'Refresh Financials (Check on first run)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-contents: write
+  contents: write
 
 concurrency:
-group: verified-db-update
-cancel-in-progress: false
+  group: verified-db-update
+  cancel-in-progress: false
 
 jobs:
-update-verified-db:
-runs-on: ubuntu-latest
-timeout-minutes: 120
+  update-verified-db:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
 
-steps:
-  - name: Checkout repository
-    uses: actions/checkout@v4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  - name: Set up Python 3.11
-    uses: actions/setup-python@v5
-    with:
-      python-version: '3.11'
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-  - name: Install dependencies
-    run: pip install --upgrade pip requests
+      - name: Install dependencies
+        run: pip install --upgrade pip requests
 
-  - name: Run Zero-Fallback Verified DB Builder
-    env:
-      PYTHONUNBUFFERED: '1'
-      SEC_USER_AGENT: 'MasterScreenQuantBot/1.0 (github-actions@masterscreen.local)'
-    run: |
-      if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-        if [ "${{ inputs.refresh_financials }}" = "true" ]; then
-          python -u scripts/build_verified_db.py --market "${{ inputs.market }}" --refresh-fin
-        else
-          python -u scripts/build_verified_db.py --market "${{ inputs.market }}"
-        fi
-      elif [ "${{ github.event.schedule }}" = "10 7 * * 1-5" ]; then
-        python -u scripts/build_verified_db.py --market KR
-      elif [ "${{ github.event.schedule }}" = "10 22 * * 1-5" ]; then
-        python -u scripts/build_verified_db.py --market US
-      else
-        python -u scripts/build_verified_db.py --market ALL --refresh-fin
-      fi
+      - name: Run Zero-Fallback Verified DB Builder
+        env:
+          PYTHONUNBUFFERED: '1'
+          SEC_USER_AGENT: 'MasterScreenQuantBot/1.0 (github-actions@masterscreen.local)'
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ inputs.refresh_financials }}" = "true" ]; then
+              python -u scripts/build_verified_db.py --market "${{ inputs.market }}" --refresh-fin
+            else
+              python -u scripts/build_verified_db.py --market "${{ inputs.market }}"
+            fi
+          elif [ "${{ github.event.schedule }}" = "10 7 * * 1-5" ]; then
+            python -u scripts/build_verified_db.py --market KR
+          elif [ "${{ github.event.schedule }}" = "10 22 * * 1-5" ]; then
+            python -u scripts/build_verified_db.py --market US
+          else
+            python -u scripts/build_verified_db.py --market ALL --refresh-fin
+          fi
 
-  - name: Commit and push verified DB
-    run: |
-      git config user.name "MasterScreen Bot"
-      git config user.email "bot@masterscreen.local"
-      if [ -d "data" ]; then
-        git add data/
-      fi
-      if ! git diff --cached --quiet; then
-        git commit -m "data: update verified DB"
-        git pull --rebase origin "${{ github.ref_name }}"
-        git push origin "HEAD:${{ github.ref_name }}"
-      else
-        echo "No changes to commit."
-      fi
+      - name: Commit and push verified DB
+        run: |
+          git config user.name "MasterScreen Bot"
+          git config user.email "bot@masterscreen.local"
+          if [ -d "data" ]; then
+            git add data/
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "data: update verified DB"
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "HEAD:${{ github.ref_name }}"
+          else
+            echo "No changes to commit."
+          fi
