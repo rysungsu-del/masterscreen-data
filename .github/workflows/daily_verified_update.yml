@@ -1,4 +1,4 @@
-name: MASTERSCREEN Daily & Quarterly Verified DB Update
+name: MASTERSCREEN Verified DB Update
 
 on:
 schedule:
@@ -8,7 +8,7 @@ schedule:
 workflow_dispatch:
 inputs:
 market:
-description: '수집 대상 시장 (KR / US / ALL)'
+description: 'Market (KR / US / ALL)'
 required: true
 default: 'KR'
 type: choice
@@ -17,7 +17,7 @@ options:
 - US
 - ALL
 refresh_financials:
-description: '재무제표 전체 새로고침 (최초 1회 체크)'
+description: 'Refresh Financials (Check on first run)'
 required: false
 default: false
 type: boolean
@@ -73,7 +73,7 @@ steps:
         git add data/
       fi
       if ! git diff --cached --quiet; then
-        git commit -m "data: update verified zero-fallback DB ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+        git commit -m "data: update verified DB"
         git pull --rebase origin "${{ github.ref_name }}"
         git push origin "HEAD:${{ github.ref_name }}"
       else
